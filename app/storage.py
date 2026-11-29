@@ -19,7 +19,9 @@ from sqlalchemy import (
     create_engine,
     delete,
     event,
+    inspect,
     select,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -56,6 +58,9 @@ class SceneRow(Base):
     lines: Mapped[list] = mapped_column(JSON)
     possible_positions: Mapped[list] = mapped_column(JSON)
     next_cue_index: Mapped[int] = mapped_column(Integer, default=0)
+    active_schedule_version: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
     created_at: Mapped[str] = mapped_column(String(40))
 
 
@@ -131,6 +136,28 @@ class Store:
         )
         self._lock = threading.RLock()
         Base.metadata.create_all(self.engine)
+        self._add_missing_columns()
+
+    def _add_missing_columns(self) -> None:
+        """给旧库补列：``create_all`` 只建新表，不会改已有表结构。"""
+
+        inspector = inspect(self.engine)
+        if "scenes" not in inspector.get_table_names():
+            return
+        existing = {
+            column["name"] for column in inspector.get_columns("scenes")
+        }
+        missing = {
+            "active_schedule_version": "INTEGER",
+        }
+        if not set(missing) - existing:
+            return
+        with self._lock, self.engine.begin() as connection:
+            for name, ddl_type in missing.items():
+                if name not in existing:
+                    connection.execute(
+                        text(f"ALTER TABLE scenes ADD COLUMN {name} {ddl_type}")
+                    )
 
     # -- 场次 ---------------------------------------------------------
     def create_scene(

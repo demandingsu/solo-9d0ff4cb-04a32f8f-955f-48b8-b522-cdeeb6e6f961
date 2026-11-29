@@ -14,14 +14,15 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import domain, schemas
-from .storage import Store
+from . import domain, schemas, scheduling
+from .schedule_storage import ScheduleStore
 
 APP_TITLE = "广播剧联排场记口令 API"
 APP_DESCRIPTION = """
-联排时场记听记台词、按到点顺序向音效师交付口令。
+联排时场记听记台词、按到点顺序向音效师交付口令；联排前音效师在这里排
+整场播放通道表。
 
-**规则**
+**口令交付**
 
 * 口令挂在某一行台词之后，按剧本顺序自动编号（从 1 开始）。
 * 每次听记提交"角色 + 原词"；服务从开场或上一笔的**所有**可能位置
@@ -33,6 +34,18 @@ APP_DESCRIPTION = """
   才会给出下一条。
 * 等待确认期间仍可继续记台词，期间跨过的口令会在之后按编号顺序补齐。
 * 听记对不上任何可能位置时整笔退回，位置和口令游标都保持不变。
+
+**播放通道表**
+
+* 每条口令从所挂台词行起播；音效师填收声行 `stop_line`，或选
+  `stop_at_scene_end=true` 播到散场。
+* 区间按半开区间处理：上一条的收声行可以就是下一条的起播行——
+  同一行先收声、再起播；同一路通道同一时刻只播一条。
+* 本场可用 `1~4` 路通道；已接好线的口令用 `fixed_channel` 指定通道。
+* 上一张表存在时，在所有可行排法里选**需要换通道的口令数最少**的
+  一张（并列时按通道号稳定取号）。
+* 排成即保存整张新表并成为当前表；排不下返回 422 并说明原因
+  （最拥挤行、固定通道冲突等），上一张表原样保留、仍可查询。
 """
 
 
@@ -51,7 +64,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
         "DATABASE_URL", "sqlite:///./data/scene_cues.db"
     )
     _prepare_sqlite_dir(url)
-    store = Store(url)
+    store = ScheduleStore(url)
 
     app = FastAPI(
         title=APP_TITLE,
@@ -93,11 +106,48 @@ def create_app(database_url: str | None = None) -> FastAPI:
             },
         )
 
+    @app.exception_handler(scheduling.ScheduleInvalid)
+    async def _schedule_invalid(
+        request: Request, exc: scheduling.ScheduleInvalid
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "error": exc.code,
+                    "message": str(exc),
+                    "schedule_saved": False,
+                    **exc.details,
+                }
+            },
+        )
+
+    @app.exception_handler(scheduling.ScheduleInfeasible)
+    async def _schedule_infeasible(
+        request: Request, exc: scheduling.ScheduleInfeasible
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "error": exc.code,
+                    "message": str(exc),
+                    "schedule_saved": False,
+                    "previous_version": exc.previous_version,
+                    **exc.details,
+                }
+            },
+        )
+
     def _get_or_404(scene_id: str) -> domain.SceneState:
         state = store.get_scene(scene_id)
         if state is None:
             raise HTTPException(status_code=404, detail="场次不存在")
         return state
+
+    def _schedule_out(scene_id: str, record: dict) -> schemas.ScheduleOut:
+        state = _get_or_404(scene_id)
+        return schemas.schedule_out(scene_id, len(state.lines), record)
 
     # -- 场次 ---------------------------------------------------------
     @app.post(
@@ -235,6 +285,103 @@ def create_app(database_url: str | None = None) -> FastAPI:
     def list_cues(scene_id: str) -> list[schemas.CueOut]:
         state = _get_or_404(scene_id)
         return [schemas.cue_out(cue) for cue in domain.build_cues(state.lines)]
+
+    # -- 播放通道表 ---------------------------------------------------
+    @app.post(
+        "/scenes/{scene_id}/schedule",
+        response_model=schemas.ScheduleOut,
+        status_code=201,
+        tags=["播放通道"],
+        summary="排齐所有口令的播放通道表",
+        description=(
+            "为每条口令填收声行（或选散场）和可选的固定通道，服务排出整张表"
+            "并保存为新版本。上一张表存在时，在全部可行排法中选需要换通道的"
+            "口令数最少的一张。排不下返回 422 并给出原因，上一张表仍可查询。"
+        ),
+        responses={
+            201: {"description": "已排出并保存整张通道表"},
+            404: {"description": "场次不存在"},
+            422: {"description": "参数不合法或排不下；不保存任何改动"},
+        },
+    )
+    def create_schedule(
+        scene_id: str, payload: schemas.ScheduleCreate
+    ) -> schemas.ScheduleOut:
+        settings = [
+            scheduling.CueSetting(
+                cue_no=item.cue_no,
+                stop_line=item.stop_line,
+                stop_at_scene_end=item.stop_at_scene_end,
+                fixed_channel=item.fixed_channel,
+            )
+            for item in payload.cues
+        ]
+        if store.get_scene(scene_id) is None:
+            raise HTTPException(status_code=404, detail="场次不存在")
+        try:
+            plan = store.create_schedule(
+                scene_id, payload.channel_count, settings
+            )
+        except scheduling.ScheduleInfeasible as exc:
+            exc.previous_version = store.active_schedule_version(scene_id)
+            raise
+        if plan is None:
+            raise HTTPException(status_code=404, detail="场次不存在")
+        record = store.get_schedule(scene_id)
+        assert record is not None
+        return _schedule_out(scene_id, record)
+
+    @app.get(
+        "/scenes/{scene_id}/schedule",
+        response_model=schemas.ScheduleOut,
+        tags=["播放通道"],
+        summary="查看当前播放通道表",
+        description="返回当前生效的整张通道表；从未排过时返回 404。",
+        responses={
+            404: {"description": "场次不存在或还没有通道表"},
+        },
+    )
+    def get_schedule(scene_id: str) -> schemas.ScheduleOut:
+        if store.get_scene(scene_id) is None:
+            raise HTTPException(status_code=404, detail="场次不存在")
+        record = store.get_schedule(scene_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404, detail="这场还没有播放通道表"
+            )
+        return _schedule_out(scene_id, record)
+
+    @app.get(
+        "/scenes/{scene_id}/schedule/versions",
+        response_model=list[schemas.ScheduleOut],
+        tags=["播放通道"],
+        summary="列出历史通道表（新到旧）",
+        responses={404: {"description": "场次不存在"}},
+    )
+    def list_schedule_versions(scene_id: str) -> list[schemas.ScheduleOut]:
+        records = store.list_schedule_versions(scene_id)
+        if records is None:
+            raise HTTPException(status_code=404, detail="场次不存在")
+        return [_schedule_out(scene_id, record) for record in records]
+
+    @app.get(
+        "/scenes/{scene_id}/schedule/versions/{version}",
+        response_model=schemas.ScheduleOut,
+        tags=["播放通道"],
+        summary="查看某一版通道表",
+        responses={
+            404: {"description": "场次或该版本不存在"},
+        },
+    )
+    def get_schedule_version(
+        scene_id: str, version: int
+    ) -> schemas.ScheduleOut:
+        if store.get_scene(scene_id) is None:
+            raise HTTPException(status_code=404, detail="场次不存在")
+        record = store.get_schedule_version(scene_id, version)
+        if record is None:
+            raise HTTPException(status_code=404, detail="没有这一版通道表")
+        return _schedule_out(scene_id, record)
 
     @app.get("/healthz", tags=["运维"], summary="健康检查")
     def healthz() -> dict[str, str]:

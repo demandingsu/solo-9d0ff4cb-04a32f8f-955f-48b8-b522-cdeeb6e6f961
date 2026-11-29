@@ -110,6 +110,9 @@ def main(base: str) -> int:
     status, scenes = call(base, "GET", "/scenes")
     check("场次出现在列表中", status == 200 and any(s["id"] == sid for s in scenes))
 
+    status, body = schedule_demo(base, sid)
+    checks.extend(body)
+
     failed = [name for name, ok in checks if not ok]
     print()
     if failed:
@@ -117,6 +120,92 @@ def main(base: str) -> int:
         return 1
     print(f"全部 {len(checks)} 项通过；场次 {sid}")
     return 0
+
+
+def schedule_demo(base: str, sid: str) -> tuple[int, list[tuple[str, bool]]]:
+    """排通道表：首排、改收声点重排、无解、旧表仍可查。"""
+
+    checks: list[tuple[str, bool]] = []
+
+    def check(name: str, condition: bool) -> None:
+        checks.append((name, condition))
+        print(("PASS " if condition else "FAIL ") + name)
+
+    status, first = call(
+        base,
+        "POST",
+        f"/scenes/{sid}/schedule",
+        {
+            "channel_count": 2,
+            "cues": [
+                {"cue_no": 1, "stop_line": 2},
+                {"cue_no": 2, "stop_at_scene_end": True},
+            ],
+        },
+    )
+    show("通道表 v1", first)
+    check("首排成功且版本为 1", status == 201 and first["version"] == 1)
+    check(
+        "首排初始通道表",
+        first["assignments"][0]["start_line"] == 1
+        and first["assignments"][0]["stop_line"] == 2,
+    )
+    check("首排不涉及换通道", first["changed_cue_nos"] == [])
+
+    # 把口令 1 的收声点从行 2 拖到散场，与口令 2 在行 3 重叠；两路通道
+    # 下只需挪动一条口令，另一条沿用上一张表。
+    status, second = call(
+        base,
+        "POST",
+        f"/scenes/{sid}/schedule",
+        {
+            "channel_count": 2,
+            "cues": [
+                {"cue_no": 1, "stop_at_scene_end": True},
+                {"cue_no": 2, "stop_line": 4},
+            ],
+        },
+    )
+    show("通道表 v2", second)
+    check("改收声点后重排成功", status == 201 and second["version"] == 2)
+    check(
+        "只换必要的通道",
+        second["changed_cue_count"] == 1
+        and len(
+            [item for item in second["assignments"] if item["changed"]]
+        )
+        == 1,
+    )
+
+    status, failure = call(
+        base,
+        "POST",
+        f"/scenes/{sid}/schedule",
+        {
+            "channel_count": 1,
+            "cues": [
+                {"cue_no": 1, "stop_line": 4},
+                {"cue_no": 2, "stop_line": 4},
+            ],
+        },
+    )
+    show("无解说明", failure)
+    check("排不下返回 422", status == 422)
+    check(
+        "无解时说明原因且未保存",
+        failure["detail"]["error"]
+        in {"channel_capacity", "no_valid_assignment"}
+        and failure["detail"]["schedule_saved"] is False,
+    )
+
+    status, current = call(base, "GET", f"/scenes/{sid}/schedule")
+    check("排不下后仍是上一张表", status == 200 and current == second)
+    status, versions = call(base, "GET", f"/scenes/{sid}/schedule/versions")
+    check(
+        "历史版本保留 1、2",
+        status == 200 and [item["version"] for item in versions] == [2, 1],
+    )
+    return status, checks
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -183,6 +183,148 @@ class ErrorBody(BaseModel):
     detail: ErrorDetail
 
 
+# -- 播放通道 -------------------------------------------------------------
+
+
+class CueScheduleIn(BaseModel):
+    """一条口令在播放通道表里的排布要求。
+
+    收声行 ``stop_line`` 是音效师填的"放到这一行为止"的行号（半开区间，
+    这一行不再出声）；也可以直接选 ``stop_at_scene_end=true`` 播到散场。
+    ``fixed_channel`` 表示这条口令已经接好线、只能走这一路。
+    """
+
+    cue_no: Annotated[int, Field(ge=1, description="剧本自动编号的口令号")]
+    stop_line: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            description="收声行号：口令从所挂台词行起播，到这一行之前收声",
+        ),
+    ] = None
+    stop_at_scene_end: Annotated[
+        bool, Field(default=False, description="true 表示一直播到散场")
+    ] = False
+    fixed_channel: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=1,
+            le=4,
+            description="已接好线的通道号（1~4）；不填表示可自由排",
+        ),
+    ] = None
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "cue_no": 1,
+                    "stop_line": 2,
+                    "stop_at_scene_end": False,
+                    "fixed_channel": 1,
+                },
+                {
+                    "cue_no": 2,
+                    "stop_line": 3,
+                    "stop_at_scene_end": False,
+                    "fixed_channel": None,
+                },
+            ]
+        }
+    }
+
+
+class ScheduleCreate(BaseModel):
+    """排一整张播放通道表：本场通道数 + 每条口令的收声行 / 散场 / 固定通道。"""
+
+    channel_count: Annotated[
+        int, Field(ge=1, le=4, description="本场可用通道数，1~4")
+    ]
+    cues: Annotated[list[CueScheduleIn], Field(min_length=1)]
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "channel_count": 2,
+                    "cues": [
+                        {"cue_no": 1, "stop_line": 2},
+                        {"cue_no": 2, "stop_at_scene_end": True},
+                    ],
+                }
+            ]
+        }
+    }
+
+
+class ScheduledCueOut(BaseModel):
+    cue_no: int
+    label: str
+    start_line: int = Field(description="起播行：口令所挂的台词行")
+    stop_line: int = Field(
+        description="收声行；等于剧本行数表示播到散场"
+    )
+    stop_kind: str = Field(description="line 或 scene_end")
+    fixed_channel: int | None = Field(description="已接好线时固定的通道")
+    channel: int = Field(description="本张表排定的通道")
+    previous_channel: int | None = Field(
+        description="上一张表所用的通道；没有上一张表时为 null"
+    )
+    changed: bool = Field(description="相对上一张表是否换了通道")
+
+
+class ScheduleOut(BaseModel):
+    scene_id: str
+    version: int = Field(description="通道表版本，从 1 开始递增")
+    channel_count: int
+    created_at: str
+    line_count: int
+    cue_count: int
+    assignments: list[ScheduledCueOut]
+    changed_cue_nos: list[int] = Field(
+        description="相对上一张表换了通道的口令；首张表为空"
+    )
+    changed_cue_count: int
+    peak_concurrency: int = Field(description="同时播放的最多口令数")
+    peak_line: int | None
+    peak_cue_nos: list[int]
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "scene_id": "…",
+                    "version": 2,
+                    "channel_count": 2,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "line_count": 4,
+                    "cue_count": 2,
+                    "assignments": [
+                        {
+                            "cue_no": 1,
+                            "label": "雨声渐强",
+                            "start_line": 1,
+                            "stop_line": 2,
+                            "stop_kind": "line",
+                            "fixed_channel": 1,
+                            "channel": 1,
+                            "previous_channel": 1,
+                            "changed": False,
+                        }
+                    ],
+                    "changed_cue_nos": [],
+                    "changed_cue_count": 0,
+                    "peak_concurrency": 1,
+                    "peak_line": 1,
+                    "peak_cue_nos": [1],
+                }
+            ]
+        }
+    }
+
+
 # -- 领域对象 -> 响应模型 -------------------------------------------------
 
 
@@ -256,4 +398,37 @@ def pending_state(state: domain.SceneState) -> PendingCueState:
         due_unconfirmed_count=domain.due_unconfirmed_count(state),
         confirmed_cue_count=len(domain.confirmed_cue_nos(state)),
         cue_total=len(domain.build_cues(state.lines)),
+    )
+
+
+def schedule_out(
+    scene_id: str, line_count: int, record: dict[str, Any]
+) -> ScheduleOut:
+    assignments = record["assignments"]
+    return ScheduleOut(
+        scene_id=scene_id,
+        version=record["version"],
+        channel_count=record["channel_count"],
+        created_at=record["created_at"],
+        line_count=line_count,
+        cue_count=len(assignments),
+        assignments=[
+            ScheduledCueOut(
+                cue_no=item["cue_no"],
+                label=item["label"],
+                start_line=item["start_line"],
+                stop_line=item["stop_line"],
+                stop_kind=item["stop_kind"],
+                fixed_channel=item["fixed_channel"],
+                channel=item["channel"],
+                previous_channel=item["previous_channel"],
+                changed=item["changed"],
+            )
+            for item in assignments
+        ],
+        changed_cue_nos=list(record["changed_cue_nos"]),
+        changed_cue_count=len(record["changed_cue_nos"]),
+        peak_concurrency=record["peak_concurrency"],
+        peak_line=record["peak_line"],
+        peak_cue_nos=list(record["peak_cue_nos"]),
     )
